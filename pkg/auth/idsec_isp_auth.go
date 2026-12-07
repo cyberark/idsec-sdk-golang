@@ -147,8 +147,11 @@ func (a *IdsecISPAuth) performIdentityRefreshAuthentication(profile *models.Idse
 		}
 	}
 
+	// A refresh without a session falls back to a full AuthIdentity, which can
+	// prompt for MFA; gate it on the process-wide mode like the login path does.
+	interactive := config.IsInteractive() && methodSettings.IdentityMFAInteractive
 	refreshSourceToken := identityAuth.SessionToken()
-	err = identityAuth.RefreshAuthIdentity(profile, methodSettings.IdentityMFAInteractive, false)
+	err = identityAuth.RefreshAuthIdentity(profile, interactive, false)
 	if err != nil && a.CacheAuthentication {
 		// Another process may have refreshed the keyring while this request was
 		// using an older rotating refresh token. Reload once and use the changed
@@ -159,7 +162,7 @@ func (a *IdsecISPAuth) performIdentityRefreshAuthentication(profile *models.Idse
 			reloadedAuth.SessionToken() != refreshSourceToken {
 			identityAuth = reloadedAuth
 			if time.Time(identityAuth.SessionExp()).Add(-time.Duration(defaultExpirationGraceDeltaSeconds) * time.Second).Before(time.Now()) {
-				err = identityAuth.RefreshAuthIdentity(profile, methodSettings.IdentityMFAInteractive, false)
+				err = identityAuth.RefreshAuthIdentity(profile, interactive, false)
 			} else {
 				err = nil
 			}

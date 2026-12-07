@@ -516,10 +516,15 @@ func TestCreateApplicationAuthMethod(t *testing.T) {
 			mockPostError:    nil,
 			expectedError:    false,
 			setupMock: func(service *IdsecPCloudApplicationsService) {
+				posted := false
 				service.doPost = func(ctx context.Context, path string, body interface{}) (*http.Response, error) {
+					posted = true
 					return MockHTTPResponse(http.StatusCreated, ""), nil
 				}
 				service.doGet = func(ctx context.Context, path string, params interface{}) (*http.Response, error) {
+					if !posted {
+						return MockHTTPResponse(http.StatusOK, `{"authentication": []}`), nil
+					}
 					return MockHTTPResponse(http.StatusOK, AuthMethodResponseJSON), nil
 				}
 			},
@@ -538,10 +543,15 @@ func TestCreateApplicationAuthMethod(t *testing.T) {
 			mockPostError:    nil,
 			expectedError:    false,
 			setupMock: func(service *IdsecPCloudApplicationsService) {
+				posted := false
 				service.doPost = func(ctx context.Context, path string, body interface{}) (*http.Response, error) {
+					posted = true
 					return MockHTTPResponse(http.StatusCreated, ""), nil
 				}
 				service.doGet = func(ctx context.Context, path string, params interface{}) (*http.Response, error) {
+					if !posted {
+						return MockHTTPResponse(http.StatusOK, `{"authentication": []}`), nil
+					}
 					// Return auth method with matching type
 					pathAuthMethodJSON := `{
 						"authentication": [
@@ -587,6 +597,7 @@ func TestCreateApplicationAuthMethod(t *testing.T) {
 			},
 			mockPostResponse: nil,
 			mockPostError:    errors.New("network error"),
+			mockGetResponse:  MockHTTPResponse(http.StatusOK, `{"authentication": []}`),
 			expectedError:    true,
 		},
 	}
@@ -625,6 +636,52 @@ func TestCreateApplicationAuthMethod(t *testing.T) {
 				t.Errorf("Expected auth method result, got nil")
 			}
 		})
+	}
+}
+
+// SFDCI-250: several certificate serial number methods on one AppID must each resolve to their own auth ID.
+func TestCreateAuthMethodMultipleCertificatesSameType(t *testing.T) {
+	t.Parallel()
+
+	existing := `{"authentication": [
+		{"auth_i_d": "1", "auth_type": "certificateSerialNumber", "auth_value": "AAAA"},
+		{"auth_i_d": "2", "auth_type": "certificateSerialNumber", "auth_value": "BBBB"}
+	]}`
+	afterCreate := `{"authentication": [
+		{"auth_i_d": "1", "auth_type": "certificateSerialNumber", "auth_value": "AAAA"},
+		{"auth_i_d": "2", "auth_type": "certificateSerialNumber", "auth_value": "BBBB"},
+		{"auth_i_d": "3", "auth_type": "certificateSerialNumber", "auth_value": "CCCC"}
+	]}`
+
+	service, err := NewIdsecPCloudApplicationsService(MockISPAuth())
+	if err != nil {
+		t.Fatalf("Failed to create IdsecPCloudApplicationsService: %v", err)
+	}
+	posts := 0
+	service.doPost = func(ctx context.Context, path string, body interface{}) (*http.Response, error) {
+		posts++
+		return MockHTTPResponse(http.StatusCreated, ""), nil
+	}
+	service.doGet = func(ctx context.Context, path string, params interface{}) (*http.Response, error) {
+		if posts == 0 {
+			return MockHTTPResponse(http.StatusOK, existing), nil
+		}
+		return MockHTTPResponse(http.StatusOK, afterCreate), nil
+	}
+
+	result, err := service.CreateAuthMethod(&applicationsmodels.IdsecPCloudCreateApplicationAuthMethod{
+		AppID:     "app-123",
+		AuthType:  applicationsmodels.ApplicationAuthMethodCertificateSerialNumber,
+		AuthValue: "CCCC",
+	})
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	if result.AuthID != "3" {
+		t.Errorf("Expected auth ID 3, got %s", result.AuthID)
+	}
+	if posts != 1 {
+		t.Errorf("Expected exactly 1 POST, got %d", posts)
 	}
 }
 

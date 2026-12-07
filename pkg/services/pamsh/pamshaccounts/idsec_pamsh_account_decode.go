@@ -10,7 +10,20 @@ import (
 // decodePamshAccountFromMap decodes a snake_case PVWA account map into IdsecPamshAccount.
 //
 // PVWA nests secret_management, which maps onto the SecretManagement pointer field.
+//
+// PVWA names the username field userName, which becomes user_name after the snake_case conversion.
+// The models call it username, so it is renamed before decoding. The caller's map is not modified.
 func decodePamshAccountFromMap(accountMap map[string]interface{}) (*accountsmodels.IdsecPamshAccount, error) {
+	if userName, ok := accountMap["user_name"]; ok {
+		aliased := make(map[string]interface{}, len(accountMap))
+		for key, value := range accountMap {
+			if key != "user_name" {
+				aliased[key] = value
+			}
+		}
+		aliased["username"] = userName
+		accountMap = aliased
+	}
 	var account accountsmodels.IdsecPamshAccount
 	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
 		TagName: "mapstructure",

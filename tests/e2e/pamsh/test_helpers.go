@@ -3,6 +3,7 @@
 package pamsh
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -128,6 +129,50 @@ func createPamshTestSafe(t *testing.T, ctx *framework.TestContext, description, 
 		Description: description,
 	})
 	require.NoError(t, err, "Failed to create PAMSH test safe")
+
+	ctx.TrackResourceByType("Safe", safe.SafeName, func() error {
+		delErr := safesSvc.Delete(&safesmodels.IdsecPamshDeleteSafe{
+			SafeID: safe.SafeID,
+		})
+		return pamshDeleteCleanupResult(t, "Safe "+safe.SafeName, delErr)
+	})
+
+	return safe
+}
+
+const (
+	// pamshE2EManagingCPMEnvVar optionally overrides the CPM user that manages the safes created by
+	// createPamshCPMTestSafe.
+	pamshE2EManagingCPMEnvVar = "IDSEC_E2E_PVWA_MANAGING_CPM"
+	// pamshE2EDefaultManagingCPM is the CPM user used when the override is not set.
+	pamshE2EDefaultManagingCPM = "PasswordManager"
+)
+
+// createPamshCPMTestSafe creates a safe managed by a CPM and registers it for deletion on cleanup.
+// The CPM user is PasswordManager unless IDSEC_E2E_PVWA_MANAGING_CPM names another one.
+//
+// Tests on secretManagement.automaticManagementEnabled need this: PVWA only honors a disabled
+// setting in a safe that has a managing CPM.
+func createPamshCPMTestSafe(t *testing.T, ctx *framework.TestContext, description, namePrefix string) *safesmodels.IdsecPamshSafe {
+	t.Helper()
+
+	cpm := os.Getenv(pamshE2EManagingCPMEnvVar)
+	if cpm == "" {
+		cpm = pamshE2EDefaultManagingCPM
+	}
+
+	safesSvc := pamshSafesService(t, ctx)
+	safeName := pamshRandomSafeName(namePrefix)
+	t.Logf("Creating PAMSH test safe with managing CPM %q: %s", cpm, safeName)
+
+	// NumberOfDaysRetention 0 for immediate deletion, as in createPamshWorkflowSafe.
+	safe, err := safesSvc.Create(&safesmodels.IdsecPamshAddSafe{
+		SafeName:              safeName,
+		Description:           description,
+		ManagingCPM:           cpm,
+		NumberOfDaysRetention: intPtr(0),
+	})
+	require.NoError(t, err, "Failed to create PAMSH test safe with managing CPM %q", cpm)
 
 	ctx.TrackResourceByType("Safe", safe.SafeName, func() error {
 		delErr := safesSvc.Delete(&safesmodels.IdsecPamshDeleteSafe{

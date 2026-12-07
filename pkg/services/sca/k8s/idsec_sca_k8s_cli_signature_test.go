@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -193,4 +194,109 @@ func TestPostWithCLISignature_MissingToken(t *testing.T) {
 	_, err := svc.postWithCLISignature("access/elevate/clusters", map[string]string{})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "ISP auth token is not available")
+}
+
+// skewedSignatureServer simulates an SCA server whose clock is serverNow. It only
+// accepts a signature valid for the current or previous 5s window of serverNow;
+// otherwise it answers 403 with a Date header of serverNow and the given body.
+func skewedSignatureServer(serverNow time.Time, path, forbiddenBody, okBody string, calls *int) []scainternal.MockEndpointConfig {
+	validFor := func(sig string) bool {
+		return sig == computeCLISignature(testCLISignatureIDToken, path, serverNow) ||
+			sig == computeCLISignature(testCLISignatureIDToken, path, serverNow.Add(-5*time.Second))
+	}
+	return []scainternal.MockEndpointConfig{
+		{
+			Matcher: func(r *http.Request) bool {
+				*calls++
+				return !validFor(r.Header.Get(cliSignatureHeader))
+			},
+			StatusCode:      http.StatusForbidden,
+			ResponseBody:    forbiddenBody,
+			ResponseHeaders: map[string]string{"Date": serverNow.UTC().Format(http.TimeFormat)},
+		},
+		{
+			Matcher:      func(_ *http.Request) bool { return true },
+			StatusCode:   http.StatusOK,
+			ResponseBody: okBody,
+		},
+	}
+}
+
+func TestCLISignature_ClockSkew_RetriesOnceWithServerTime(t *testing.T) {
+	for name, body := range map[string]string{
+		"sca message":  `{"message": "Forbidden - check if your time is in sync"}`,
+		"dpa wrapping": `SCA eligibility request failed`,
+	} {
+		for _, skew := range []time.Duration{-60 * time.Second, 12 * time.Second, 60 * time.Second} {
+			t.Run(fmt.Sprintf("%s/%s", name, skew), func(t *testing.T) {
+				calls := 0
+				serverNow := time.Now().UTC().Add(-skew) // local clock is `skew` ahead of the server
+				client, cleanup := scainternal.SetupMockSCAService(t,
+					skewedSignatureServer(serverNow, "/access/AWS/eligibility/clusters/evaluate", body, mockEvaluateResponse, &calls))
+				defer cleanup()
+
+				svc := setupK8sElevateService(client)
+				_, err := svc.EvaluateEligibility(&k8smodels.IdsecSCAK8sEvaluateRequest{
+					Targets: []k8smodels.IdsecSCAK8sEvaluateTarget{validEvaluateFQDNTarget},
+				}, "AWS")
+				require.NoError(t, err, "must succeed after one skew-corrected retry")
+				require.Equal(t, 2, calls, "exactly one retry")
+				require.Empty(t, client.GetHeaders()[cliSignatureHeader])
+			})
+		}
+	}
+}
+
+func TestCLISignature_ClockSkew_NoRetryWhenClocksAgree(t *testing.T) {
+	calls := 0
+	client, cleanup := scainternal.SetupMockSCAService(t, []scainternal.MockEndpointConfig{
+		{
+			Matcher:         func(_ *http.Request) bool { calls++; return true },
+			StatusCode:      http.StatusForbidden,
+			ResponseBody:    `{"message": "Forbidden"}`,
+			ResponseHeaders: map[string]string{"Date": time.Now().UTC().Format(http.TimeFormat)},
+		},
+	})
+	defer cleanup()
+
+	svc := setupK8sElevateService(client)
+	_, err := svc.Elevate(&validFQDNReq)
+	require.Error(t, err)
+	require.Equal(t, 1, calls, "a 403 with no clock difference must not be retried")
+}
+
+func TestCLISignature_ClockSkew_NoRetryWithoutDate(t *testing.T) {
+	calls := 0
+	client, cleanup := scainternal.SetupMockSCAService(t, []scainternal.MockEndpointConfig{
+		{
+			Matcher:      func(_ *http.Request) bool { calls++; return true },
+			StatusCode:   http.StatusForbidden,
+			ResponseBody: `{"message": "Forbidden"}`,
+		},
+	})
+	defer cleanup()
+
+	svc := setupK8sElevateService(client)
+	_, err := svc.Elevate(&validFQDNReq)
+	require.Error(t, err)
+	require.Equal(t, 1, calls)
+}
+
+func TestCLISignature_ClockSkew_RetryOnlyOnce(t *testing.T) {
+	calls := 0
+	client, cleanup := scainternal.SetupMockSCAService(t, []scainternal.MockEndpointConfig{
+		{
+			Matcher:         func(_ *http.Request) bool { calls++; return true },
+			StatusCode:      http.StatusForbidden,
+			ResponseBody:    `{"message": "Forbidden - check if your time is in sync"}`,
+			ResponseHeaders: map[string]string{"Date": time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)},
+		},
+	})
+	defer cleanup()
+
+	svc := setupK8sElevateService(client)
+	_, err := svc.Elevate(&validFQDNReq)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "time is in sync", "server message must reach the user")
+	require.Equal(t, 2, calls, "must stop after a single retry")
 }

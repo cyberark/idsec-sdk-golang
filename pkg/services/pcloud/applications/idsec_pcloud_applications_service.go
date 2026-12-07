@@ -358,32 +358,47 @@ func (s *IdsecPCloudApplicationsService) CreateAuthMethod(createApplicationAuthM
 		authMethodJSON["EnvVarName"] = *createApplicationAuthMethod.EnvVarName
 		authMethodJSON["EnvVarValue"] = *createApplicationAuthMethod.EnvVarValue
 	}
-	// Retry in cases of parallel auth method creations
-	for i := 0; i < maxAuthMethodCreationRetries; i++ {
-		response, err := s.postOperation()(context.Background(), fmt.Sprintf(applicationAuthMethodsURL, createApplicationAuthMethod.AppID), map[string]interface{}{"authentication": authMethodJSON})
+	listFilter := &applicationsmodels.IdsecPCloudApplicationAuthMethodsFilter{
+		AppID:     createApplicationAuthMethod.AppID,
+		AuthTypes: []string{createApplicationAuthMethod.AuthType},
+	}
+	// Snapshot existing IDs so the new record can be told apart from older ones of the same type
+	existingMethods, err := s.ListAuthMethodsBy(listFilter)
+	if err != nil {
+		return nil, err
+	}
+	existingIDs := make(map[string]bool, len(existingMethods))
+	for _, authMethod := range existingMethods {
+		existingIDs[authMethod.AuthID] = true
+	}
+	// POST exactly once, retries below only re-read the list
+	response, err := s.postOperation()(context.Background(), fmt.Sprintf(applicationAuthMethodsURL, createApplicationAuthMethod.AppID), map[string]interface{}{"authentication": authMethodJSON})
+	if err != nil {
+		return nil, err
+	}
+	defer func(Body io.ReadCloser) {
+		err := Body.Close()
 		if err != nil {
-			return nil, err
+			common.GlobalLogger.Warning("Error closing response body")
 		}
-		defer func(Body io.ReadCloser) {
-			err := Body.Close()
-			if err != nil {
-				common.GlobalLogger.Warning("Error closing response body")
-			}
-		}(response.Body)
-		if response.StatusCode != http.StatusCreated {
-			return nil, fmt.Errorf("failed to create application auth method - [%d] - [%s]", response.StatusCode, common.SerializeResponseToJSON(response.Body))
-		}
-		authMethods, err := s.ListAuthMethodsBy(&applicationsmodels.IdsecPCloudApplicationAuthMethodsFilter{
-			AppID:     createApplicationAuthMethod.AppID,
-			AuthTypes: []string{createApplicationAuthMethod.AuthType},
-		})
+	}(response.Body)
+	if response.StatusCode != http.StatusCreated {
+		return nil, fmt.Errorf("failed to create application auth method - [%d] - [%s]", response.StatusCode, common.SerializeResponseToJSON(response.Body))
+	}
+	// Retry in cases of eventual consistency
+	for i := 0; i < maxAuthMethodCreationRetries; i++ {
+		authMethods, err := s.ListAuthMethodsBy(listFilter)
 		if err != nil {
 			return nil, err
 		}
 		for _, authMethod := range authMethods {
-			if authMethod.AuthType == createApplicationAuthMethod.AuthType {
-				return authMethod, nil
+			if existingIDs[authMethod.AuthID] || authMethod.AuthType != createApplicationAuthMethod.AuthType {
+				continue
 			}
+			if createApplicationAuthMethod.AuthValue != "" && authMethod.AuthValue != createApplicationAuthMethod.AuthValue {
+				continue
+			}
+			return authMethod, nil
 		}
 		time.Sleep(authMethodCreationRetryDelay)
 	}

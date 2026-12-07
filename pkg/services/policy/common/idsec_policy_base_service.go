@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/mitchellh/mapstructure"
 	"github.com/cyberark/idsec-sdk-golang/pkg/auth"
@@ -20,6 +21,16 @@ const (
 	policiesURL = "/api/policies"
 	policyURL   = "/api/policies/%s"
 )
+
+// policyNotFoundErrorCode is the UAP error code returned with a 404 when a policy does not exist.
+const policyNotFoundErrorCode = "UAP1001"
+
+// isPolicyNotFound reports whether a response means the policy itself does not exist.
+// Both the 404 and the UAP error code are required, so a bare 404 from a gateway or a wrong
+// route stays a plain error and cannot make a caller drop a live policy from state.
+func isPolicyNotFound(statusCode int, body string) bool {
+	return statusCode == http.StatusNotFound && strings.Contains(body, policyNotFoundErrorCode)
+}
 
 // IdsecPolicyBasePolicyPage is a page of Raw Policy items.
 type IdsecPolicyBasePolicyPage = common.IdsecPage[map[string]interface{}]
@@ -96,7 +107,13 @@ func (s *IdsecPolicyBaseService) BasePolicy(policyID string, schema *reflect.Typ
 		}
 	}(response.Body)
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to retrieve policy - [%d] - [%s]", response.StatusCode, common.SerializeResponseToJSON(response.Body))
+		body := common.SerializeResponseToJSON(response.Body)
+		if isPolicyNotFound(response.StatusCode, body) {
+			// Wraps common.ErrNotFound so the provider's Read removes the resource from state and the
+			// next plan recreates it, instead of failing the run on a policy deleted outside Terraform.
+			return nil, fmt.Errorf("policy [%s] not found - [%d] - [%s]: %w", policyID, response.StatusCode, body, common.ErrNotFound)
+		}
+		return nil, fmt.Errorf("failed to retrieve policy - [%d] - [%s]", response.StatusCode, body)
 	}
 	policyJSON, err := common.DeserializeJSONSnakeSchema(response.Body, schema)
 	if err != nil {
@@ -138,7 +155,12 @@ func (s *IdsecPolicyBaseService) BaseDeletePolicy(policyID string) error {
 		}
 	}(response.Body)
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to delete policy - [%d] - [%s]", response.StatusCode, common.SerializeResponseToJSON(response.Body))
+		body := common.SerializeResponseToJSON(response.Body)
+		if isPolicyNotFound(response.StatusCode, body) {
+			// Wraps common.ErrNotFound so a caller can tell "already gone" from a failed delete.
+			return fmt.Errorf("policy [%s] not found - [%d] - [%s]: %w", policyID, response.StatusCode, body, common.ErrNotFound)
+		}
+		return fmt.Errorf("failed to delete policy - [%d] - [%s]", response.StatusCode, body)
 	}
 	return nil
 }

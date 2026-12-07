@@ -2,6 +2,7 @@ package pamshaccounts
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -129,14 +130,45 @@ func (s *IdsecPamshAccountsService) updateCredentialsInVault(accountID, newCrede
 	return nil
 }
 
-func (s *IdsecPamshAccountsService) parseAccountResponse(responseBody io.ReadCloser) (*accountsmodels.IdsecPamshAccount, error) {
-	accountJSON, err := common.DeserializeJSONSnake(responseBody)
+// platformAccountProperties keys are case-sensitive PVWA property names, not field names, so they must
+// bypass the camelCase/snake_case conversion. Any new account send/receive path must do the same.
+const (
+	// PVWA wire key (camelCase).
+	pvwaPlatformAccountPropertiesKey = "platformAccountProperties"
+	// SDK model key (snake_case).
+	modelPlatformAccountPropertiesKey = "platform_account_properties"
+)
+
+// serializePamshAccountPayload converts the model to a camelCase payload, adding the platform account
+// properties afterwards so their keys stay unchanged.
+func serializePamshAccountPayload(item interface{}, platformAccountProperties map[string]interface{}) (map[string]interface{}, error) {
+	payload, err := common.SerializeJSONCamel(item)
 	if err != nil {
 		return nil, err
 	}
-	accountJSONMap, ok := accountJSON.(map[string]interface{})
+	if len(platformAccountProperties) > 0 {
+		payload[pvwaPlatformAccountPropertiesKey] = platformAccountProperties
+	}
+	return payload, nil
+}
+
+// parseAccountResponse decodes a PVWA account response into the model, keeping the platform account
+// property keys as returned.
+func parseAccountResponse(responseBody io.ReadCloser) (*accountsmodels.IdsecPamshAccount, error) {
+	var accountJSON interface{}
+	if err := json.NewDecoder(responseBody).Decode(&accountJSON); err != nil {
+		return nil, err
+	}
+	rawAccountMap, ok := accountJSON.(map[string]interface{})
 	if !ok {
 		return nil, fmt.Errorf("failed to parse account response: unexpected type %T", accountJSON)
+	}
+	// Take the properties out so the snake_case conversion skips them.
+	platformAccountProperties, hasPlatformAccountProperties := rawAccountMap[pvwaPlatformAccountPropertiesKey]
+	delete(rawAccountMap, pvwaPlatformAccountPropertiesKey)
+	accountJSONMap := common.ConvertToSnakeCase(rawAccountMap, nil).(map[string]interface{})
+	if hasPlatformAccountProperties {
+		accountJSONMap[modelPlatformAccountPropertiesKey] = platformAccountProperties
 	}
 	return decodePamshAccountFromMap(accountJSONMap)
 }
@@ -190,7 +222,7 @@ func (s *IdsecPamshAccountsService) Get(getAccount *accountsmodels.IdsecPamshGet
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to retrieve account - [%d] - [%s]", response.StatusCode, common.SerializeResponseToJSON(response.Body))
 	}
-	return s.parseAccountResponse(response.Body)
+	return parseAccountResponse(response.Body)
 }
 
 // Create method is intended for Terraform use only.
@@ -199,10 +231,7 @@ func (s *IdsecPamshAccountsService) Get(getAccount *accountsmodels.IdsecPamshGet
 func (s *IdsecPamshAccountsService) Create(addAccount *accountsmodels.IdsecPamshAddAccount) (*accountsmodels.IdsecPamshAccount, error) {
 	setAccountNameIfMissing(addAccount)
 	s.Logger.Info("Adding account [%s]", addAccount.Name)
-	if addAccount.SecretManagement != nil && !addAccount.SecretManagement.AutomaticManagementEnabled {
-		addAccount.SecretManagement = nil
-	}
-	addAccountJSON, err := common.SerializeJSONCamel(addAccount)
+	addAccountJSON, err := serializePamshAccountPayload(addAccount, addAccount.PlatformAccountProperties)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +262,7 @@ func (s *IdsecPamshAccountsService) Create(addAccount *accountsmodels.IdsecPamsh
 		pagination.CloseResponse(response)
 		return nil, createErr
 	}
-	account, err := s.parseAccountResponse(response.Body)
+	account, err := parseAccountResponse(response.Body)
 	pagination.CloseResponse(response)
 	if err != nil {
 		return nil, err
@@ -246,10 +275,7 @@ func (s *IdsecPamshAccountsService) Create(addAccount *accountsmodels.IdsecPamsh
 // https://docs.cyberark.com/Product-Doc/OnlineHelp/PAS/Latest/en/Content/SDK/UpdateAccount%20v10.htm
 func (s *IdsecPamshAccountsService) Update(updateAccount *accountsmodels.IdsecPamshUpdateAccount) (*accountsmodels.IdsecPamshAccount, error) {
 	s.Logger.Info("Updating account [%s]", updateAccount.AccountID)
-	if updateAccount.SecretManagement != nil && !updateAccount.SecretManagement.AutomaticManagementEnabled {
-		updateAccount.SecretManagement = nil
-	}
-	updateAccountJSON, err := common.SerializeJSONCamel(updateAccount)
+	updateAccountJSON, err := serializePamshAccountPayload(updateAccount, updateAccount.PlatformAccountProperties)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +303,7 @@ func (s *IdsecPamshAccountsService) Update(updateAccount *accountsmodels.IdsecPa
 		if response.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("failed to update account - [%d] - [%s]", response.StatusCode, common.SerializeResponseToJSON(response.Body))
 		}
-		account, err = s.parseAccountResponse(response.Body)
+		account, err = parseAccountResponse(response.Body)
 		if err != nil {
 			return nil, err
 		}

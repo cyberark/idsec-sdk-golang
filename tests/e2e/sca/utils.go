@@ -429,8 +429,30 @@ func RunGroupAccessElevateTest(
 		DirectoryID: target.DirectoryID,
 		Groups:      target.GroupID,
 	})
-	require.Nil(t, elevateResp)
-	verifyAzureElevateFailsForNonEntraUser(t, err, "GroupAccess Azure elevation")
+	verifyGroupAzureElevateFailsForNonEntraUser(t, elevateResp, err, "GroupAccess Azure elevation")
+}
+
+// verifyGroupAzureElevateFailsForNonEntraUser accepts either failure shape: an HTTP error,
+// or a successful response whose per-target ErrorInfo is CA1003/CA1040 with no session.
+func verifyGroupAzureElevateFailsForNonEntraUser(
+	t *testing.T,
+	resp *scagroupaccessmodels.IdsecSCAGroupAccessElevateResponse,
+	err error,
+	operation string,
+) {
+	t.Helper()
+
+	if err != nil {
+		verifyAzureElevateFailsForNonEntraUser(t, err, operation)
+		return
+	}
+	require.NotNil(t, resp)
+	require.NotEmpty(t, resp.Response.Results, "%s returned no results", operation)
+	for _, r := range resp.Response.Results {
+		require.Empty(t, r.SessionID, "%s must not create a session for group %s", operation, r.GroupID)
+		require.NotNil(t, r.ErrorInfo, "%s: expected ErrorInfo for group %s", operation, r.GroupID)
+		require.Contains(t, []string{"CA1003", "CA1040"}, strings.ToUpper(r.ErrorInfo.Code))
+	}
 }
 
 func verifyAzureElevateFailsForNonEntraUser(t *testing.T, err error, operation string) {

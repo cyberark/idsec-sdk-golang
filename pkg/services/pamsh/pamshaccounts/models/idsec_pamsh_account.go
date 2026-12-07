@@ -8,7 +8,7 @@ const (
 
 // IdsecPamshAccountSecretManagement represents the secret management properties of an account.
 type IdsecPamshAccountSecretManagement struct {
-	AutomaticManagementEnabled bool   `json:"automatic_management_enabled,omitempty" mapstructure:"automatic_management_enabled,omitempty" desc:"Whether the account secret is managed automatically" flag:"automatic-management-enabled"`
+	AutomaticManagementEnabled *bool  `json:"automatic_management_enabled,omitempty" mapstructure:"automatic_management_enabled,omitempty" desc:"Whether the account secret is managed automatically" flag:"automatic-management-enabled" default:"true"`
 	ManualManagementReason     string `json:"manual_management_reason,omitempty" mapstructure:"manual_management_reason,omitempty" desc:"The reason for disabling automatic management" flag:"manual-management-reason"`
 	LastModifiedTime           int    `json:"last_modified_time,omitempty" mapstructure:"last_modified_time,omitempty" desc:"Last time the account was modified" flag:"last-modified-time"`
 }
@@ -23,7 +23,7 @@ type IdsecPamshAccount struct {
 	Name                      string                             `json:"name" mapstructure:"name" desc:"The name of the account" flag:"name" validate:"required"`
 	SafeName                  string                             `json:"safe_name" mapstructure:"safe_name" desc:"The name of the Safe where the account is stored" flag:"safe-name" validate:"required"`
 	PlatformID                string                             `json:"platform_id,omitempty" mapstructure:"platform_id,omitempty" desc:"The ID of the platform assigned to the account" flag:"platform-id"`
-	Username                  string                             `json:"username,omitempty" mapstructure:"user_name,omitempty" desc:"The account username" flag:"username"`
+	Username                  string                             `json:"username,omitempty" mapstructure:"username,omitempty" desc:"The account username" flag:"username"`
 	Address                   string                             `json:"address,omitempty" mapstructure:"address,omitempty" desc:"The name or address of the machine where the account is used" flag:"address"`
 	SecretType                string                             `json:"secret_type,omitempty" mapstructure:"secret_type,omitempty" desc:"The type of secret (password,key)" flag:"secret-type" choices:"password,key"`
 	PlatformAccountProperties map[string]interface{}             `json:"platform_account_properties,omitempty" mapstructure:"platform_account_properties,omitempty" desc:"The object containing key-value pairs to associate with the account, as defined by the account platform. Optional properties that do not exist or internal properties are not returned" flag:"platform-account-properties"`

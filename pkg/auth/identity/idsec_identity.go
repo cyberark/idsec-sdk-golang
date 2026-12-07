@@ -548,6 +548,14 @@ func (ai *IdsecIdentity) performIdpAuthentication(startAuthResponse *identity.St
 	if ai.isPolling {
 		return errors.New("MFA / IDP Polling is already in progress")
 	}
+	// A browser-based IdP login cannot be completed unattended. In silent or
+	// agent mode the redirect URL is never shown, so polling would just sit
+	// for secondsPollTime; fail fast instead. This is keyed on the process-wide
+	// setting, not the `interactive` argument, which also folds in the profile's
+	// identity_mfa_interactive and must not disable SSO in a terminal session.
+	if !config.IsInteractive() {
+		return fmt.Errorf("%w: identity provider (SSO) authentication requires a browser and interactive mode", authcommon.ErrMFARequired)
+	}
 	if interactive {
 		// When stdout is reserved for machine-readable output (e.g. kubectl-login), use stderr.
 		promptOut := io.Writer(os.Stdout)

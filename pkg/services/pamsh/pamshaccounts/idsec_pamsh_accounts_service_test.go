@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/cyberark/idsec-sdk-golang/pkg/common"
 	"github.com/cyberark/idsec-sdk-golang/pkg/services/pamsh/pamshaccounts/internal"
 	accountsmodels "github.com/cyberark/idsec-sdk-golang/pkg/services/pamsh/pamshaccounts/models"
 )
@@ -283,7 +284,7 @@ func TestCreate_includes_secret_management_in_payload(t *testing.T) {
 		Name:     "opts-account",
 		SafeName: "safe-1",
 		SecretManagement: &accountsmodels.IdsecPamshAccountSecretManagement{
-			AutomaticManagementEnabled: true,
+			AutomaticManagementEnabled: common.Ptr(true),
 			ManualManagementReason:     "manual-reason",
 			LastModifiedTime:           12345,
 		},
@@ -428,7 +429,7 @@ func TestUpdate_includes_secret_management_in_patch(t *testing.T) {
 	_, err := svc.Update(&accountsmodels.IdsecPamshUpdateAccount{
 		AccountID: accountID,
 		SecretManagement: &accountsmodels.IdsecPamshAccountSecretManagement{
-			AutomaticManagementEnabled: true,
+			AutomaticManagementEnabled: common.Ptr(true),
 			ManualManagementReason:     "reason",
 			LastModifiedTime:           99,
 		},
@@ -533,6 +534,136 @@ func TestUpdate_error_on_patch_non_ok_status(t *testing.T) {
 	require.Contains(t, err.Error(), "400")
 }
 
+func TestCreate_preserves_platform_account_property_keys(t *testing.T) {
+	t.Parallel()
+
+	var payload map[string]interface{}
+
+	parts := internal.SetupMockPVWAServicePartsWithTransport(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/PasswordVault/API/Accounts") {
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			require.NoError(t, json.Unmarshal(body, &payload))
+			return &http.Response{
+				StatusCode: http.StatusCreated,
+				Body: io.NopCloser(strings.NewReader(`{
+					"id": "aid-props",
+					"name": "props-account",
+					"platformAccountProperties": {"Description": "Example description", "LogonDomain": "example.local"}
+				}`)),
+				Header:  http.Header{"Content-Type": []string{"application/json"}},
+				Request: req,
+			}, nil
+		}
+		return notFoundResponse(req)
+	}))
+	svc := newTestPamshAccountsService(parts)
+
+	account, err := svc.Create(&accountsmodels.IdsecPamshAddAccount{
+		Name:       "props-account",
+		SafeName:   "safe-1",
+		PlatformID: "GenericWebApp",
+		PlatformAccountProperties: map[string]interface{}{
+			"Description": "Example description",
+			"LogonDomain": "example.local",
+		},
+	})
+	require.NoError(t, err)
+
+	// Write path: user-defined keys are sent unchanged, regular fields are still camelCase.
+	require.Equal(t, map[string]interface{}{
+		"Description": "Example description",
+		"LogonDomain": "example.local",
+	}, payload["platformAccountProperties"])
+	require.Equal(t, "safe-1", payload["safeName"])
+	require.Equal(t, "GenericWebApp", payload["platformId"])
+
+	// Read path: keys returned by PVWA are stored unchanged.
+	require.Equal(t, map[string]interface{}{
+		"Description": "Example description",
+		"LogonDomain": "example.local",
+	}, account.PlatformAccountProperties)
+	require.Equal(t, "aid-props", account.AccountID)
+}
+
+func TestUpdate_preserves_platform_account_property_keys(t *testing.T) {
+	t.Parallel()
+
+	const accountID = "aid-patch-props"
+	var operations []map[string]interface{}
+
+	parts := internal.SetupMockPVWAServicePartsWithTransport(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/PasswordVault/API/Accounts/"+accountID) {
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			require.NoError(t, json.Unmarshal(body, &operations))
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{
+					"id": %q,
+					"name": "patch-props",
+					"platformAccountProperties": {"Description": "Updated description"}
+				}`, accountID))),
+				Header:  http.Header{"Content-Type": []string{"application/json"}},
+				Request: req,
+			}, nil
+		}
+		return notFoundResponse(req)
+	}))
+	svc := newTestPamshAccountsService(parts)
+
+	account, err := svc.Update(&accountsmodels.IdsecPamshUpdateAccount{
+		AccountID: accountID,
+		PlatformAccountProperties: map[string]interface{}{
+			"Description": "Updated description",
+		},
+	})
+	require.NoError(t, err)
+
+	value, ok := patchReplaceValue(operations, "platformAccountProperties")
+	require.True(t, ok, "expected a replace operation for /platformAccountProperties, got %v", patchPaths(operations))
+	require.Equal(t, map[string]interface{}{"Description": "Updated description"}, value)
+
+	require.Equal(t, map[string]interface{}{"Description": "Updated description"}, account.PlatformAccountProperties)
+}
+
+func TestGet_preserves_platform_account_property_keys(t *testing.T) {
+	t.Parallel()
+
+	const accountID = "aid-get-props"
+
+	parts := internal.SetupMockPVWAServicePartsWithTransport(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/PasswordVault/API/Accounts/"+accountID) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{
+					"id": %q,
+					"name": "get-props",
+					"safeName": "MySafe",
+					"platformAccountProperties": {"Description": "x", "LogonDomain": "y", "Port": "8443"}
+				}`, accountID))),
+				Header:  http.Header{"Content-Type": []string{"application/json"}},
+				Request: req,
+			}, nil
+		}
+		return notFoundResponse(req)
+	}))
+	svc := newTestPamshAccountsService(parts)
+
+	account, err := svc.Get(&accountsmodels.IdsecPamshGetAccount{AccountID: accountID})
+	require.NoError(t, err)
+	require.Equal(t, map[string]interface{}{
+		"Description": "x",
+		"LogonDomain": "y",
+		"Port":        "8443",
+	}, account.PlatformAccountProperties)
+	// Regular fields are still converted to snake_case and decoded.
+	require.Equal(t, "MySafe", account.SafeName)
+	require.Equal(t, "get-props", account.Name)
+}
+
 func notFoundResponse(req *http.Request) (*http.Response, error) {
 	return &http.Response{
 		StatusCode: http.StatusNotFound,
@@ -589,7 +720,7 @@ func assertFullPVWAAccountContract(t *testing.T, account *accountsmodels.IdsecPa
 	require.Equal(t, "MySafe", account.SafeName)
 	require.Equal(t, "admin", account.Username)
 	require.NotNil(t, account.SecretManagement)
-	require.True(t, account.SecretManagement.AutomaticManagementEnabled)
+	require.Equal(t, common.Ptr(true), account.SecretManagement.AutomaticManagementEnabled)
 	require.Equal(t, "Reason text", account.SecretManagement.ManualManagementReason)
 	require.Equal(t, 99, account.SecretManagement.LastModifiedTime)
 }

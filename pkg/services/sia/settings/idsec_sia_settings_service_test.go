@@ -3000,3 +3000,108 @@ func TestSetZspList_EmptySetting(t *testing.T) {
 		})
 	}
 }
+
+func TestRdpFileSigning(t *testing.T) {
+	// The settings API returns camelCase keys, which the service converts to snake_case when decoding.
+	const withCertificateMetadataJSON = `{
+		"feature_conf": {
+			"enabled": true,
+			"pfxSecretId": "secret-id-1",
+			"certificateMetadata": {
+				"name": "signing.pfx",
+				"thumbprint": "AB12CD34",
+				"validFrom": "2026-01-01T00:00:00Z",
+				"validTo": "2027-01-01T00:00:00Z",
+				"uploadedBy": "admin@example.com"
+			}
+		}
+	}`
+	const withoutCertificateMetadataJSON = `{
+		"feature_conf": {
+			"enabled": false
+		}
+	}`
+	const nullCertificateMetadataJSON = `{
+		"feature_conf": {
+			"enabled": false,
+			"pfxSecretId": "",
+			"certificateMetadata": null
+		}
+	}`
+
+	tests := []struct {
+		name           string
+		mockResponse   *http.Response
+		mockError      error
+		expectedResult *settingsmodels.IdsecSIASettingsRdpFileSigning
+		expectedError  bool
+	}{
+		{
+			name:         "success_get_rdp_file_signing_with_certificate_metadata",
+			mockResponse: MockHTTPResponse(http.StatusOK, withCertificateMetadataJSON),
+			expectedResult: &settingsmodels.IdsecSIASettingsRdpFileSigning{
+				Enabled:     common.Ptr(true),
+				PfxSecretId: common.Ptr("secret-id-1"),
+				CertificateMetadata: &settingsmodels.IdsecSIASettingsRdpFileSigningCertificateMetadata{
+					Name:       "signing.pfx",
+					Thumbprint: "AB12CD34",
+					ValidFrom:  "2026-01-01T00:00:00Z",
+					ValidTo:    "2027-01-01T00:00:00Z",
+					UploadedBy: "admin@example.com",
+				},
+			},
+		},
+		{
+			name:         "success_get_rdp_file_signing_without_certificate_metadata",
+			mockResponse: MockHTTPResponse(http.StatusOK, withoutCertificateMetadataJSON),
+			expectedResult: &settingsmodels.IdsecSIASettingsRdpFileSigning{
+				Enabled: common.Ptr(false),
+			},
+		},
+		{
+			name:         "success_get_rdp_file_signing_with_null_certificate_metadata",
+			mockResponse: MockHTTPResponse(http.StatusOK, nullCertificateMetadataJSON),
+			expectedResult: &settingsmodels.IdsecSIASettingsRdpFileSigning{
+				Enabled:     common.Ptr(false),
+				PfxSecretId: common.Ptr(""),
+			},
+		},
+		{
+			name:          "error_http_request_failed",
+			mockError:     errors.New("network error"),
+			expectedError: true,
+		},
+		{
+			name:          "error_no_feature_conf",
+			mockResponse:  MockHTTPResponse(http.StatusOK, SettingResponseNoFeatureConfJSON),
+			expectedError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			service, err := NewIdsecSIASettingsService(MockISPAuth())
+			if err != nil {
+				t.Fatalf("Failed to create IdsecSIASettingsService: %v", err)
+			}
+			service.doGet = MockGetFunc(tt.mockResponse, tt.mockError)
+			result, err := service.RdpFileSigning()
+
+			if tt.expectedError {
+				if err == nil {
+					t.Errorf("Expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("Expected no error, got %v", err)
+				return
+			}
+			if !reflect.DeepEqual(result, tt.expectedResult) {
+				t.Errorf("Expected result %+v, got %+v", tt.expectedResult, result)
+			}
+		})
+	}
+}

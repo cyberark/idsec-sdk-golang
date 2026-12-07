@@ -78,7 +78,7 @@ func TestBuildPamshAccountPatchOperations_fromUpdateModel(t *testing.T) {
 	updateAccount := &accountsmodels.IdsecPamshUpdateAccount{
 		AccountID: "aid-patch-opts",
 		SecretManagement: &accountsmodels.IdsecPamshAccountSecretManagement{
-			AutomaticManagementEnabled: true,
+			AutomaticManagementEnabled: common.Ptr(true),
 			ManualManagementReason:     "reason",
 			LastModifiedTime:           99,
 		},

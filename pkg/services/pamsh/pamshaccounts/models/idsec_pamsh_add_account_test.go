@@ -30,7 +30,7 @@ func TestIdsecPamshAddAccount_SerializeJSONCamel(t *testing.T) {
 				Name:     "opts-account",
 				SafeName: "safe-1",
 				SecretManagement: &IdsecPamshAccountSecretManagement{
-					AutomaticManagementEnabled: true,
+					AutomaticManagementEnabled: common.Ptr(true),
 					ManualManagementReason:     "manual-reason",
 					LastModifiedTime:           12345,
 				},
@@ -51,7 +51,7 @@ func TestIdsecPamshAddAccount_SerializeJSONCamel(t *testing.T) {
 				Name:     "secret-only",
 				SafeName: "safe-1",
 				SecretManagement: &IdsecPamshAccountSecretManagement{
-					AutomaticManagementEnabled: true,
+					AutomaticManagementEnabled: common.Ptr(true),
 					ManualManagementReason:     "reason",
 					LastModifiedTime:           99,
 				},

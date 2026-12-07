@@ -22,6 +22,8 @@ type MockEndpointConfig struct {
 	StatusCode   int
 	ResponseBody string
 	OnRequest    func(*http.Request) // optional callback to verify/capture requests
+	// ResponseHeaders are optional extra headers set on the response (e.g. Date).
+	ResponseHeaders map[string]string
 }
 
 // SetupMockSCAService creates a mock ISP service client with endpoint matchers.
@@ -47,6 +49,9 @@ func SetupMockSCAService(t *testing.T, configs []MockEndpointConfig) (*isp.Idsec
 			if config.Matcher(r) {
 				if config.OnRequest != nil {
 					config.OnRequest(r)
+				}
+				for k, v := range config.ResponseHeaders {
+					w.Header().Set(k, v)
 				}
 				w.WriteHeader(config.StatusCode)
 				_, _ = w.Write([]byte(config.ResponseBody))

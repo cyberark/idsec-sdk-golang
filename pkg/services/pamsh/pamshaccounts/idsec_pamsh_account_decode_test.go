@@ -49,7 +49,7 @@ func TestDecodePamshAccountFromMap(t *testing.T) {
 				AccountID: "aid-2",
 				Name:      "acct",
 				SecretManagement: &accountsmodels.IdsecPamshAccountSecretManagement{
-					AutomaticManagementEnabled: true,
+					AutomaticManagementEnabled: common.Ptr(true),
 					ManualManagementReason:     "reason",
 					LastModifiedTime:           99,
 				},
@@ -97,7 +97,31 @@ func TestDecodePamshAccountFromMap_success_full_pvwa_camel_json(t *testing.T) {
 	require.Equal(t, "MySafe", account.SafeName)
 	require.Equal(t, "admin", account.Username)
 	require.NotNil(t, account.SecretManagement)
-	require.True(t, account.SecretManagement.AutomaticManagementEnabled)
+	require.Equal(t, common.Ptr(true), account.SecretManagement.AutomaticManagementEnabled)
 	require.Equal(t, "Reason text", account.SecretManagement.ManualManagementReason)
 	require.Equal(t, 99, account.SecretManagement.LastModifiedTime)
+}
+
+func TestDecodePamshAccountFromMap_doesNotMutateInput(t *testing.T) {
+	t.Parallel()
+
+	input := map[string]interface{}{"id": "aid-1", "user_name": "admin"}
+	account, err := decodePamshAccountFromMap(input)
+	require.NoError(t, err)
+	require.Equal(t, "admin", account.Username)
+	require.Contains(t, input, "user_name", "the caller's map must keep its original key")
+	require.NotContains(t, input, "username", "the caller's map must not gain the alias")
+}
+
+func TestDecodePamshAccountsFromMaps_aliasesUserName(t *testing.T) {
+	t.Parallel()
+
+	accounts, err := decodePamshAccountsFromMaps([]interface{}{
+		map[string]interface{}{"id": "aid-1", "name": "first", "user_name": "alice"},
+		map[string]interface{}{"id": "aid-2", "name": "second", "user_name": "bob"},
+	})
+	require.NoError(t, err)
+	require.Len(t, accounts, 2)
+	require.Equal(t, "alice", accounts[0].Username)
+	require.Equal(t, "bob", accounts[1].Username)
 }
