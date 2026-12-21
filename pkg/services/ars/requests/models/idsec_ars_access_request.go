@@ -40,6 +40,9 @@ type IdsecARSAccessRequest struct {
 	LastExecutedStep   string                              `json:"last_executed_step,omitempty" mapstructure:"last_executed_step,omitempty" desc:"Last step that was actually executed"`
 	Associations       map[string][]map[string]interface{} `json:"associations,omitempty" mapstructure:"associations,omitempty" desc:"Entity associations to the request"`
 	FinalizationReason string                              `json:"finalization_reason,omitempty" mapstructure:"finalization_reason,omitempty" desc:"Reason for canceling or rejecting or approving the request"`
+	AssignedApprovers  []map[string]interface{}            `json:"assigned_approvers,omitempty" mapstructure:"assigned_approvers,omitempty" desc:"Entities who are assigned to approve the request"`
+	FailureReason      map[string]interface{}              `json:"failure_reason,omitempty" mapstructure:"failure_reason,omitempty" desc:"Why the request failed (code, message and description), if it did"`
+	RequestType        string                              `json:"request_type,omitempty" mapstructure:"request_type,omitempty" desc:"Type of the request, e.g. ON_DEMAND or DUAL_CONTROL"`
 	Requester          map[string]interface{}              `json:"requester,omitempty" mapstructure:"requester,omitempty" desc:"The requester of the request"`
 	CreatedBy          string                              `json:"created_by,omitempty" mapstructure:"created_by,omitempty" desc:"Who created the request (extended response)"`
 	CreatedAt          string                              `json:"created_at,omitempty" mapstructure:"created_at,omitempty" desc:"Creation time of the request (extended response)"`

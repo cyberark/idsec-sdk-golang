@@ -20,7 +20,21 @@ const (
 
 // IdsecARSValueValidator is a validator applied to a request form question answer.
 type IdsecARSValueValidator struct {
-	Name string `json:"name" mapstructure:"name" desc:"Name of the validator"`
+	Name                      string   `json:"name" mapstructure:"name" desc:"Name of the validator"`
+	ErrorMessage              string   `json:"error_message,omitempty" mapstructure:"error_message,omitempty" desc:"Message shown when the validation fails"`
+	Regex                     string   `json:"regex,omitempty" mapstructure:"regex,omitempty" desc:"Regex the answer must match (regex_validator)"`
+	MinLength                 *int     `json:"min_length,omitempty" mapstructure:"min_length,omitempty" desc:"Minimum answer length (length_validator)"`
+	MaxLength                 *int     `json:"max_length,omitempty" mapstructure:"max_length,omitempty" desc:"Maximum answer length (length_validator)"`
+	Format                    string   `json:"format,omitempty" mapstructure:"format,omitempty" desc:"Expected date / time format (datetime_format_validator)"`
+	PastDatetimeAllowed       *bool    `json:"past_datetime_allowed,omitempty" mapstructure:"past_datetime_allowed,omitempty" desc:"Whether a past date / time is allowed (datetime_format_validator)"`
+	MaxDaysAhead              *int     `json:"max_days_ahead,omitempty" mapstructure:"max_days_ahead,omitempty" desc:"How many days ahead the start may be (start_date_range_validator)"`
+	CurrentHourAllowed        *bool    `json:"current_hour_allowed,omitempty" mapstructure:"current_hour_allowed,omitempty" desc:"Whether the current hour may be the start (start_date_range_validator)"`
+	StartDateKey              string   `json:"start_date_key,omitempty" mapstructure:"start_date_key,omitempty" desc:"Question key holding the start date (end_date_start_date_range_validator)"`
+	MaxRange                  *int     `json:"max_range,omitempty" mapstructure:"max_range,omitempty" desc:"Maximum hours between start and end (end_time_range_validator)"`
+	ConditionKey              string   `json:"condition_key,omitempty" mapstructure:"condition_key,omitempty" desc:"Question key the condition is checked on (cross_value_validator)"`
+	ConditionRegex            string   `json:"condition_regex,omitempty" mapstructure:"condition_regex,omitempty" desc:"Regex the condition key must match for this validator to apply (cross_value_validator)"`
+	RequiredValueRegex        string   `json:"required_value_regex,omitempty" mapstructure:"required_value_regex,omitempty" desc:"Regex the answer must match when the condition applies (cross_value_validator)"`
+	VisualComponentsModifiers []string `json:"visual_components_modifiers,omitempty" mapstructure:"visual_components_modifiers,omitempty" desc:"UI hints for the question (cross_value_validator)"`
 }
 
 // IdsecARSSurveyQuestion is a single question in a request form.

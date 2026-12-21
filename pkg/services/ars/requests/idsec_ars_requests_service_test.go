@@ -158,17 +158,21 @@ func TestSortQueryParam(t *testing.T) {
 func TestListQueryFromFilter(t *testing.T) {
 	assert.Equal(t, map[string]string{"extended": "false", "limit": "1000"}, listQueryFromFilter(nil))
 	assert.Equal(t, map[string]string{
-		"extended": "true",
-		"limit":    "50",
-		"offset":   "10",
-		"sort":     "created_at desc",
-		"filter":   "requestState eq 'PENDING'",
+		"extended":    "true",
+		"limit":       "50",
+		"offset":      "10",
+		"sort":        "created_at desc",
+		"filter":      "requestState eq 'PENDING'",
+		"requestRole": "APPROVER",
+		"freeText":    "10.0.0.1",
 	}, listQueryFromFilter(&requestsmodels.IdsecARSFilter{
-		Filter:   "requestState eq 'PENDING'",
-		Extended: true,
-		Offset:   10,
-		Limit:    50,
-		Sort:     []requestsmodels.IdsecARSSortQuery{{Field: "created_at", Direction: requestsmodels.SortDirectionDesc}},
+		Filter:      "requestState eq 'PENDING'",
+		RequestRole: "APPROVER",
+		FreeText:    "10.0.0.1",
+		Extended:    true,
+		Offset:      10,
+		Limit:       50,
+		Sort:        []requestsmodels.IdsecARSSortQuery{{Field: "created_at", Direction: requestsmodels.SortDirectionDesc}},
 	}))
 }
 
@@ -508,4 +512,42 @@ func TestSubmit_pollTimesOut(t *testing.T) {
 	})
 	_, err := svc.Submit(&requestsmodels.IdsecARSSubmitAccessRequest{Poll: true, TargetCategory: requestsmodels.TargetCategoryVM})
 	require.ErrorContains(t, err, "timed out polling access request [req-1]")
+}
+
+func TestGet_parsesDualControlFields(t *testing.T) {
+	svc, _ := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
+		respond(w, http.StatusOK, `{"requestId":"r1","targetCategory":"VM","requestState":"FINISHED","requestResult":"FAILED",`+
+			`"requestType":"DUAL_CONTROL","failureReason":{"code":"NO_APPROVERS_FOUND","message":"Your action failed","description":"No approvers are assigned"},`+
+			`"assignedApprovers":[{"entityId":"a1","entityName":"approver@example.com"}]}`)
+	})
+	request, err := svc.Get(&requestsmodels.IdsecARSGetAccessRequest{RequestID: "r1"})
+	require.NoError(t, err)
+	assert.Equal(t, requestsmodels.RequestTypeDualControl, request.RequestType)
+	assert.Equal(t, "NO_APPROVERS_FOUND", request.FailureReason["code"])
+	assert.Equal(t, "No approvers are assigned", request.FailureReason["description"])
+	require.Len(t, request.AssignedApprovers, 1)
+	assert.Equal(t, "approver@example.com", request.AssignedApprovers[0]["entity_name"])
+}
+
+func TestListRequestForms_parsesValidatorSettings(t *testing.T) {
+	svc, _ := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
+		respond(w, http.StatusOK, `{"requestForms":[{"targetCategory":"VM","requestType":"DUAL_CONTROL","requestForm":{"questions":[`+
+			`{"key":"start","required":true,"validators":[{"name":"start_date_range_validator","maxDaysAhead":30,"currentHourAllowed":false}]},`+
+			`{"key":"end","required":true,"validators":[{"name":"end_time_range_validator","maxRange":120,"startDateKey":"start"}]},`+
+			`{"key":"host","required":true,"validators":[{"name":"length_validator","maxLength":255,"errorMessage":"too long"}]}]}}]}`)
+	})
+	forms, err := svc.ListRequestForms(&requestsmodels.IdsecARSListAccessRequestForms{TargetCategory: "VM", RequestType: requestsmodels.RequestTypeDualControl})
+	require.NoError(t, err)
+	questions := forms.RequestForms[0].RequestForm.Questions
+	start := questions[0].Validators[0]
+	require.NotNil(t, start.MaxDaysAhead)
+	assert.Equal(t, 30, *start.MaxDaysAhead)
+	require.NotNil(t, start.CurrentHourAllowed)
+	assert.False(t, *start.CurrentHourAllowed)
+	require.NotNil(t, questions[1].Validators[0].MaxRange)
+	assert.Equal(t, 120, *questions[1].Validators[0].MaxRange)
+	assert.Equal(t, "start", questions[1].Validators[0].StartDateKey)
+	require.NotNil(t, questions[2].Validators[0].MaxLength)
+	assert.Equal(t, 255, *questions[2].Validators[0].MaxLength)
+	assert.Equal(t, "too long", questions[2].Validators[0].ErrorMessage)
 }

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -29,6 +30,21 @@ const (
 	maxAuthMethodCreationRetries = 5
 	authMethodCreationRetryDelay = 1 * time.Second
 )
+
+// appLocks serializes auth method writes per application. pCloud loses concurrent POSTs to one
+// application (all answer 201, only some records survive), and Terraform creates sibling resources in
+// parallel, so writes to one application must not overlap. It is package level so that every service
+// instance in the process shares it.
+var appLocks sync.Map
+
+// lockApp takes the write lock of an application and returns the function that releases it.
+func lockApp(appID string) func() {
+	// Application IDs may be matched case-insensitively by the backend, so do not let casing split the lock
+	lock, _ := appLocks.LoadOrStore(strings.ToLower(appID), &sync.Mutex{})
+	mutex := lock.(*sync.Mutex)
+	mutex.Lock()
+	return mutex.Unlock
+}
 
 // IdsecPCloudApplicationsService is the service for managing pCloud Applications.
 type IdsecPCloudApplicationsService struct {
@@ -300,6 +316,12 @@ func (s *IdsecPCloudApplicationsService) ListBy(filter *applicationsmodels.Idsec
 // CreateAuthMethod creates a new pCloud application auth method.
 // https://docs.cyberark.com/Product-Doc/OnlineHelp/PrivCloud/Latest/en/Content/WebServices/Add%20Authentication.htm
 func (s *IdsecPCloudApplicationsService) CreateAuthMethod(createApplicationAuthMethod *applicationsmodels.IdsecPCloudCreateApplicationAuthMethod) (*applicationsmodels.IdsecPCloudApplicationAuthMethod, error) {
+	defer lockApp(createApplicationAuthMethod.AppID)()
+	return s.createAuthMethodLocked(createApplicationAuthMethod)
+}
+
+// createAuthMethodLocked creates an auth method, the caller must hold the application lock.
+func (s *IdsecPCloudApplicationsService) createAuthMethodLocked(createApplicationAuthMethod *applicationsmodels.IdsecPCloudCreateApplicationAuthMethod) (*applicationsmodels.IdsecPCloudApplicationAuthMethod, error) {
 	s.Logger.Info("Creating pCloud application auth method")
 	if !slices.Contains(applicationsmodels.ApplicationAuthMethodTypes, createApplicationAuthMethod.AuthType) {
 		return nil, fmt.Errorf("unsupported auth type: %s", createApplicationAuthMethod.AuthType)
@@ -328,21 +350,22 @@ func (s *IdsecPCloudApplicationsService) CreateAuthMethod(createApplicationAuthM
 			authMethodJSON["Comment"] = *createApplicationAuthMethod.Comment
 		}
 	case applicationsmodels.ApplicationAuthMethodCertificateAttr:
-		if createApplicationAuthMethod.Subject != nil {
+		// Send only the attributes that are set, the API rejects an empty list (e.g. "Subject": [])
+		if len(createApplicationAuthMethod.Subject) > 0 {
 			subjects := []string{}
 			for _, subject := range createApplicationAuthMethod.Subject {
 				subjects = append(subjects, fmt.Sprintf("%s=%s", subject.Key, subject.Value))
 			}
 			authMethodJSON["Subject"] = subjects
 		}
-		if createApplicationAuthMethod.Issuer != nil {
+		if len(createApplicationAuthMethod.Issuer) > 0 {
 			issuers := []string{}
 			for _, issuer := range createApplicationAuthMethod.Issuer {
 				issuers = append(issuers, fmt.Sprintf("%s=%s", issuer.Key, issuer.Value))
 			}
 			authMethodJSON["Issuer"] = issuers
 		}
-		if createApplicationAuthMethod.SubjectAlternativeName != nil {
+		if len(createApplicationAuthMethod.SubjectAlternativeName) > 0 {
 			subjectAlternativeNames := []string{}
 			for _, subjectAlternativeName := range createApplicationAuthMethod.SubjectAlternativeName {
 				subjectAlternativeNames = append(subjectAlternativeNames, fmt.Sprintf("%s=%s", subjectAlternativeName.Key, subjectAlternativeName.Value))
@@ -386,38 +409,94 @@ func (s *IdsecPCloudApplicationsService) CreateAuthMethod(createApplicationAuthM
 		return nil, fmt.Errorf("failed to create application auth method - [%d] - [%s]", response.StatusCode, common.SerializeResponseToJSON(response.Body))
 	}
 	// Retry in cases of eventual consistency
+	var newMethods []*applicationsmodels.IdsecPCloudApplicationAuthMethod
 	for i := 0; i < maxAuthMethodCreationRetries; i++ {
 		authMethods, err := s.ListAuthMethodsBy(listFilter)
 		if err != nil {
 			return nil, err
 		}
+		newMethods = newMethods[:0]
 		for _, authMethod := range authMethods {
 			if existingIDs[authMethod.AuthID] || authMethod.AuthType != createApplicationAuthMethod.AuthType {
 				continue
 			}
-			if createApplicationAuthMethod.AuthValue != "" && authMethod.AuthValue != createApplicationAuthMethod.AuthValue {
-				continue
+			newMethods = append(newMethods, authMethod)
+			if authMethodMatchesCreate(createApplicationAuthMethod, authMethod) {
+				return authMethod, nil
 			}
-			return authMethod, nil
+		}
+		// The API may reformat values. Writes to this application are serialized, so once exactly one
+		// record is new it is ours, and waiting longer would only hold the lock for the other creates.
+		if len(newMethods) == 1 {
+			return newMethods[0], nil
 		}
 		time.Sleep(authMethodCreationRetryDelay)
 	}
 	return nil, fmt.Errorf("created auth method not found")
 }
 
+// authMethodMatchesCreate reports whether a listed auth method has the content that was requested,
+// so concurrent creates of the same type on one application do not pick each other's record.
+func authMethodMatchesCreate(create *applicationsmodels.IdsecPCloudCreateApplicationAuthMethod, listed *applicationsmodels.IdsecPCloudApplicationAuthMethod) bool {
+	if create.AuthValue != "" && listed.AuthValue != create.AuthValue {
+		return false
+	}
+	switch create.AuthType {
+	case applicationsmodels.ApplicationAuthMethodCertificateAttr:
+		return certKeyValsEqual(create.Subject, listed.Subject) &&
+			certKeyValsEqual(create.Issuer, listed.Issuer) &&
+			certKeyValsEqual(create.SubjectAlternativeName, listed.SubjectAlternativeName)
+	case applicationsmodels.ApplicationAuthMethodKubernetes:
+		return strPtrEqual(create.Namespace, listed.Namespace) &&
+			strPtrEqual(create.Image, listed.Image) &&
+			strPtrEqual(create.EnvVarName, listed.EnvVarName) &&
+			strPtrEqual(create.EnvVarValue, listed.EnvVarValue)
+	}
+	return true
+}
+
+// certKeyValsEqual compares two certificate attribute lists ignoring order. Nil and empty are equal.
+func certKeyValsEqual(a, b []applicationsmodels.IdsecPCloudApplicationAuthMethodCertKeyVal) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	toStrings := func(items []applicationsmodels.IdsecPCloudApplicationAuthMethodCertKeyVal) []string {
+		result := make([]string, len(items))
+		for i, item := range items {
+			result[i] = item.Key + "=" + item.Value
+		}
+		slices.Sort(result)
+		return result
+	}
+	return slices.Equal(toStrings(a), toStrings(b))
+}
+
+// strPtrEqual compares two optional strings, nil is treated as an empty string.
+func strPtrEqual(a, b *string) bool {
+	var av, bv string
+	if a != nil {
+		av = *a
+	}
+	if b != nil {
+		bv = *b
+	}
+	return av == bv
+}
+
 // UpdateAuthMethod updates a pCloud application auth method.
 // https://docs.cyberark.com/Product-Doc/OnlineHelp/PrivCloud/Latest/en/Content/WebServices/Add%20Authentication.htm
 func (s *IdsecPCloudApplicationsService) UpdateAuthMethod(updateApplicationAuthMethod *applicationsmodels.IdsecPCloudUpdateApplicationAuthMethod) (*applicationsmodels.IdsecPCloudApplicationAuthMethod, error) {
 	s.Logger.Info("Updating pCloud application auth method")
+	defer lockApp(updateApplicationAuthMethod.AppID)()
 	_, err := s.GetAuthMethod(&applicationsmodels.IdsecPCloudGetApplicationAuthMethod{AppID: updateApplicationAuthMethod.AppID, AuthID: updateApplicationAuthMethod.AuthID})
 	if err != nil {
 		return nil, err
 	}
-	err = s.DeleteAuthMethod(&applicationsmodels.IdsecPCloudDeleteApplicationAuthMethod{AppID: updateApplicationAuthMethod.AppID, AuthID: updateApplicationAuthMethod.AuthID})
+	err = s.deleteAuthMethodLocked(&applicationsmodels.IdsecPCloudDeleteApplicationAuthMethod{AppID: updateApplicationAuthMethod.AppID, AuthID: updateApplicationAuthMethod.AuthID})
 	if err != nil {
 		return nil, err
 	}
-	return s.CreateAuthMethod(&applicationsmodels.IdsecPCloudCreateApplicationAuthMethod{
+	return s.createAuthMethodLocked(&applicationsmodels.IdsecPCloudCreateApplicationAuthMethod{
 		AppID:                  updateApplicationAuthMethod.AppID,
 		AuthType:               updateApplicationAuthMethod.AuthType,
 		AuthValue:              updateApplicationAuthMethod.AuthValue,
@@ -452,6 +531,12 @@ func (s *IdsecPCloudApplicationsService) GetAuthMethod(getApplicationAuthMethod 
 // DeleteAuthMethod deletes a pCloud application auth method.
 // https://docs.cyberark.com/Product-Doc/OnlineHelp/PrivCloud/Latest/en/Content/WebServices/Delete%20a%20Specific%20Authentication.htm
 func (s *IdsecPCloudApplicationsService) DeleteAuthMethod(deleteApplicationAuthMethod *applicationsmodels.IdsecPCloudDeleteApplicationAuthMethod) error {
+	defer lockApp(deleteApplicationAuthMethod.AppID)()
+	return s.deleteAuthMethodLocked(deleteApplicationAuthMethod)
+}
+
+// deleteAuthMethodLocked deletes an auth method, the caller must hold the application lock.
+func (s *IdsecPCloudApplicationsService) deleteAuthMethodLocked(deleteApplicationAuthMethod *applicationsmodels.IdsecPCloudDeleteApplicationAuthMethod) error {
 	s.Logger.Info("Deleting pCloud application auth method")
 	response, err := s.deleteOperation()(context.Background(), fmt.Sprintf(applicationAuthMethodURL, deleteApplicationAuthMethod.AppID, deleteApplicationAuthMethod.AuthID), nil, nil)
 	if err != nil {
@@ -487,6 +572,10 @@ func parseCertKeyValStrings(raw interface{}) ([]map[string]interface{}, error) {
 		item, ok := rawItem.(string)
 		if !ok {
 			return nil, fmt.Errorf("unsupported item format [%T]", rawItem)
+		}
+		// The API returns unset attributes as empty strings, treat them as "no attributes"
+		if strings.TrimSpace(item) == "" {
+			continue
 		}
 		key, value, found := strings.Cut(item, "=")
 		if !found {

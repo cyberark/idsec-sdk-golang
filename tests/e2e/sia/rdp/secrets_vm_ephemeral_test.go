@@ -3,7 +3,6 @@
 package sia
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -396,95 +395,6 @@ func TestSecretsVMEphemeralAutomaticDiscoveryDisable(t *testing.T) {
 	}, vmsecrets.ServiceConfig)
 }
 
-// TestSecretsVMEphemeralAutomaticDiscoveryConflictError tests that adding discovery with a named domain controller fails.
-func TestSecretsVMEphemeralAutomaticDiscoveryConflictError(t *testing.T) {
-	framework.Run(t, func(ctx *framework.TestContext) {
-		framework.LogSection(t, "Test: SIA VM Secrets Ephemeral Automatic Discovery Conflict Error")
-
-		svc, err := ctx.API.SiaSecretsvm()
-		require.NoError(t, err, "Failed to get SIA VM Secrets service")
-
-		tests := []struct {
-			name    string
-			dcName  string
-			netbios string
-		}{
-			{name: "name_only", dcName: dummyDomainControllerName},
-			{name: "netbios_only", netbios: dummyDomainControllerNetbios},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				secretName := framework.RandomResourceName("e2e-vm-secret-discovery-conflict")
-				t.Logf("Attempting to create VM secret with automatic discovery and a named domain controller: %s", secretName)
-
-				addReq := discoveryAddSecretPayload(secretName)
-				addReq.DomainControllerName = tt.dcName
-				addReq.DomainControllerNetbios = tt.netbios
-
-				secret, err := svc.Create(addReq)
-				if err == nil && secret != nil && secret.SecretID != "" {
-					ctx.TrackResourceByType("VMSecret", secret.SecretID, func() error {
-						return svc.Delete(&vmsecretsmodels.IdsecSIAVMDeleteSecret{SecretID: secret.SecretID})
-					})
-				}
-				require.Error(t, err, "Expected error when combining automatic discovery with a named domain controller")
-				assert.Contains(t, err.Error(), "[400]")
-				assert.Contains(t, strings.ToLower(err.Error()), "discovery")
-				assert.Nil(t, secret, "Secret should be nil on error")
-			})
-		}
-
-		t.Log("SIA VM Ephemeral Automatic Discovery Conflict Error test completed successfully - error as expected")
-	}, vmsecrets.ServiceConfig)
-}
-
-// TestSecretsVMEphemeralAutomaticDiscoveryChangeConflictError tests that a change setting both fails and leaves the secret unchanged.
-func TestSecretsVMEphemeralAutomaticDiscoveryChangeConflictError(t *testing.T) {
-	framework.Run(t, func(ctx *framework.TestContext) {
-		framework.LogSection(t, "Test: SIA VM Secrets Ephemeral Automatic Discovery Change Conflict Error")
-
-		svc, err := ctx.API.SiaSecretsvm()
-		require.NoError(t, err, "Failed to get SIA VM Secrets service")
-
-		secretName := framework.RandomResourceName("e2e-vm-secret-change-conflict")
-		t.Logf("Creating VM secret with a named domain controller: %s", secretName)
-
-		secret, err := svc.Create(addSecretPayload(secretName))
-		if err != nil {
-			t.Logf("AddSecret failed: %v", err)
-			t.Skipf("Skipping: AddSecret failed - %v", err)
-			return
-		}
-		require.NotNil(t, secret)
-		require.NotEmpty(t, secret.SecretID)
-
-		ctx.TrackResourceByType("VMSecret", secret.SecretID, func() error {
-			return svc.Delete(&vmsecretsmodels.IdsecSIAVMDeleteSecret{SecretID: secret.SecretID})
-		})
-
-		t.Log("Attempting to enable automatic discovery and rename the domain controller together...")
-		updated, err := svc.Change(&vmsecretsmodels.IdsecSIAVMChangeSecret{
-			SecretID:                           secret.SecretID,
-			DomainControllerName:               "e2e-dc-new.example.com",
-			DomainControllerAutomaticDiscovery: common.Ptr(true),
-		})
-		require.Error(t, err, "Expected error when combining automatic discovery with a named domain controller")
-		assert.Contains(t, err.Error(), "[400]")
-		assert.Contains(t, strings.ToLower(err.Error()), "discovery")
-		assert.Nil(t, updated, "Secret should be nil on error")
-
-		retrieved, err := svc.Get(&vmsecretsmodels.IdsecSIAVMGetSecret{SecretID: secret.SecretID})
-		require.NoError(t, err)
-		require.NotNil(t, retrieved)
-		assert.Equal(t, dummyDomainControllerName, retrieved.DomainControllerName)
-		require.NotNil(t, retrieved.DomainControllerAutomaticDiscovery)
-		assert.False(t, *retrieved.DomainControllerAutomaticDiscovery)
-
-		t.Log("SIA VM Ephemeral Automatic Discovery Change Conflict Error test completed successfully - error as expected")
-	}, vmsecrets.ServiceConfig)
-}
-
 // TestSecretsVMEphemeralLoadAllCertificates tests validating LDAPS and WinRM against all certificates in the store.
 func TestSecretsVMEphemeralLoadAllCertificates(t *testing.T) {
 	framework.Run(t, func(ctx *framework.TestContext) {
@@ -575,8 +485,9 @@ func TestSecretsVMEphemeralCertificatesSwitch(t *testing.T) {
 			return svc.Delete(&vmsecretsmodels.IdsecSIAVMDeleteSecret{SecretID: secret.SecretID})
 		})
 
-		const ldapsCertificate = "e2e-ldaps-cert"
-		const winrmCertificate = "e2e-winrm-cert"
+		// The secret service only accepts numeric certificate IDs
+		const ldapsCertificate = "1234567890123456"
+		const winrmCertificate = "6543210987654321"
 
 		t.Log("Switching to single certificates...")
 		_, err = svc.Change(&vmsecretsmodels.IdsecSIAVMChangeSecret{

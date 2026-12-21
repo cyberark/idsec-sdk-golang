@@ -157,6 +157,12 @@ func listQueryFromFilter(filter *requestsmodels.IdsecARSFilter) map[string]strin
 	if filter.Filter != "" {
 		query["filter"] = filter.Filter
 	}
+	if filter.RequestRole != "" {
+		query["requestRole"] = filter.RequestRole
+	}
+	if filter.FreeText != "" {
+		query["freeText"] = filter.FreeText
+	}
 	return query
 }
 

@@ -3,11 +3,16 @@ package applications
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cyberark/idsec-sdk-golang/pkg/auth"
 	"github.com/cyberark/idsec-sdk-golang/pkg/common"
@@ -1070,5 +1075,441 @@ func TestServiceConfig(t *testing.T) {
 				t.Errorf("Expected service config %+v, got %+v", ServiceConfig, result)
 			}
 		})
+	}
+}
+
+func TestParseCertKeyValStrings(t *testing.T) {
+	tests := []struct {
+		name        string
+		raw         interface{}
+		expected    []map[string]interface{}
+		expectError bool
+	}{
+		{name: "empty_string", raw: "", expected: []map[string]interface{}{}},
+		{name: "blank_string", raw: "   ", expected: []map[string]interface{}{}},
+		{name: "list_with_empty_item", raw: []interface{}{""}, expected: []map[string]interface{}{}},
+		{name: "single_string", raw: "CN=a", expected: []map[string]interface{}{{"key": "CN", "value": "a"}}},
+		{name: "list_skips_empty_items", raw: []interface{}{"CN=a", "", "O=b"}, expected: []map[string]interface{}{{"key": "CN", "value": "a"}, {"key": "O", "value": "b"}}},
+		{name: "invalid_format", raw: "garbage", expectError: true},
+		{name: "unsupported_type", raw: 5, expectError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := parseCertKeyValStrings(tt.raw)
+			if tt.expectError {
+				if err == nil {
+					t.Fatalf("Expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Expected no error, got %v", err)
+			}
+			if !reflect.DeepEqual(result, tt.expected) {
+				t.Errorf("Expected %v, got %v", tt.expected, result)
+			}
+		})
+	}
+}
+
+func TestListAuthMethodsSingleAttributeCertificates(t *testing.T) {
+	body := `{"authentication":[
+{"authID":"1","AuthType":"certificateattr","Subject":"","Issuer":"","SubjectAlternativeName":"DNS Name=host.example.com"},
+{"authID":"2","AuthType":"certificateattr","Subject":"CN=myapp","Issuer":"","SubjectAlternativeName":""},
+{"authID":"3","AuthType":"certificateattr","Subject":"","Issuer":"CN=Test CA","SubjectAlternativeName":""}]}`
+	service, err := NewIdsecPCloudApplicationsService(MockISPAuth())
+	if err != nil {
+		t.Fatalf("Failed to create IdsecPCloudApplicationsService: %v", err)
+	}
+	service.doGet = MockGetFunc(MockHTTPResponse(http.StatusOK, body), nil)
+
+	result, err := service.ListAuthMethods(&applicationsmodels.IdsecPCloudListApplicationAuthMethods{AppID: "app-123"})
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	if len(result) != 3 {
+		t.Fatalf("Expected 3 auth methods, got %d", len(result))
+	}
+	if len(result[0].Subject) != 0 || len(result[0].Issuer) != 0 || len(result[0].SubjectAlternativeName) != 1 {
+		t.Errorf("SAN-only method parsed wrong: %+v", result[0])
+	}
+	if len(result[1].Subject) != 1 || len(result[1].Issuer) != 0 || len(result[1].SubjectAlternativeName) != 0 {
+		t.Errorf("Subject-only method parsed wrong: %+v", result[1])
+	}
+	if len(result[2].Subject) != 0 || len(result[2].Issuer) != 1 || len(result[2].SubjectAlternativeName) != 0 {
+		t.Errorf("Issuer-only method parsed wrong: %+v", result[2])
+	}
+	if result[0].SubjectAlternativeName[0].Key != "DNS Name" || result[0].SubjectAlternativeName[0].Value != "host.example.com" {
+		t.Errorf("SAN value parsed wrong: %+v", result[0].SubjectAlternativeName[0])
+	}
+}
+
+// fakeAuthMethodsAPI is a minimal in-memory pCloud auth methods API for create tests.
+type fakeAuthMethodsAPI struct {
+	mu      sync.Mutex
+	records []map[string]interface{}
+	posts   int
+
+	// loseOverlapping makes a POST that starts while another one is in flight answer 201 without
+	// storing its record, which is what the real tenant does to parallel creates on one application.
+	loseOverlapping bool
+	// rendezvous makes every POST wait until that many POSTs are in flight (or 2s pass), so a test
+	// can force an overlap without relying on timing
+	rendezvous  int32
+	met         atomic.Bool
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	lost        atomic.Int32
+}
+
+func (f *fakeAuthMethodsAPI) post(_ context.Context, _ string, body interface{}) (*http.Response, error) {
+	current := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for {
+		seen := f.maxInFlight.Load()
+		if current <= seen || f.maxInFlight.CompareAndSwap(seen, current) {
+			break
+		}
+	}
+	if f.rendezvous > 0 {
+		// Once enough POSTs have met, latecomers must not wait for partners that already left
+		deadline := time.Now().Add(2 * time.Second)
+		for !f.met.Load() && time.Now().Before(deadline) {
+			if f.inFlight.Load() >= f.rendezvous {
+				f.met.Store(true)
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if f.loseOverlapping {
+		// Hold the request open long enough for a parallel one to overlap with it
+		time.Sleep(20 * time.Millisecond)
+		if f.inFlight.Load() > 1 {
+			f.lost.Add(1)
+			f.mu.Lock()
+			f.posts++
+			f.mu.Unlock()
+			return MockHTTPResponse(http.StatusCreated, ""), nil
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.posts++
+	in := body.(map[string]interface{})["authentication"].(map[string]interface{})
+	record := map[string]interface{}{
+		"auth_i_d":  fmt.Sprintf("%d", len(f.records)+1),
+		"auth_type": in["AuthType"],
+	}
+	for from, to := range map[string]string{
+		"AuthValue": "auth_value", "Subject": "subject", "Issuer": "issuer",
+		"SubjectAlternativeName": "subject_alternative_name", "Namespace": "namespace",
+		"Image": "image", "EnvVarName": "env_var_name", "EnvVarValue": "env_var_value",
+	} {
+		if v, ok := in[from]; ok {
+			record[to] = v
+		}
+	}
+	// Like the real API, unset certificate attributes come back as empty strings
+	if in["AuthType"] == applicationsmodels.ApplicationAuthMethodCertificateAttr {
+		for _, key := range []string{"subject", "issuer", "subject_alternative_name"} {
+			if _, ok := record[key]; !ok {
+				record[key] = ""
+			}
+		}
+	}
+	f.records = append(f.records, record)
+	return MockHTTPResponse(http.StatusCreated, ""), nil
+}
+
+func (f *fakeAuthMethodsAPI) get(_ context.Context, _ string, _ interface{}) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	body, err := json.Marshal(map[string]interface{}{"authentication": f.records})
+	if err != nil {
+		return nil, err
+	}
+	return MockHTTPResponse(http.StatusOK, string(body)), nil
+}
+
+func newServiceWithFakeAPI(t *testing.T) (*IdsecPCloudApplicationsService, *fakeAuthMethodsAPI) {
+	t.Helper()
+	service, err := NewIdsecPCloudApplicationsService(MockISPAuth())
+	if err != nil {
+		t.Fatalf("Failed to create IdsecPCloudApplicationsService: %v", err)
+	}
+	fake := &fakeAuthMethodsAPI{records: []map[string]interface{}{}}
+	service.doPost = fake.post
+	service.doGet = fake.get
+	return service, fake
+}
+
+func certAttrCreate(sanValue string) *applicationsmodels.IdsecPCloudCreateApplicationAuthMethod {
+	return &applicationsmodels.IdsecPCloudCreateApplicationAuthMethod{
+		AppID:    "app-123",
+		AuthType: applicationsmodels.ApplicationAuthMethodCertificateAttr,
+		SubjectAlternativeName: []applicationsmodels.IdsecPCloudApplicationAuthMethodCertKeyVal{
+			{Key: "DNS Name", Value: sanValue},
+		},
+	}
+}
+
+func TestCreateAuthMethodCertificateAttrSequentialDistinctIDs(t *testing.T) {
+	t.Parallel()
+	service, fake := newServiceWithFakeAPI(t)
+
+	first, err := service.CreateAuthMethod(certAttrCreate("a.example.com"))
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	second, err := service.CreateAuthMethod(certAttrCreate("b.example.com"))
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	if first.AuthID == second.AuthID {
+		t.Errorf("Expected distinct auth IDs, both got %s", first.AuthID)
+	}
+	if second.SubjectAlternativeName[0].Value != "b.example.com" {
+		t.Errorf("Second create returned the wrong record: %+v", second)
+	}
+	if fake.posts != 2 {
+		t.Errorf("Expected 2 POSTs, got %d", fake.posts)
+	}
+}
+
+func TestCreateAuthMethodCertificateAttrConcurrentDistinctIDs(t *testing.T) {
+	t.Parallel()
+	service, fake := newServiceWithFakeAPI(t)
+	fake.loseOverlapping = true
+
+	values := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com"}
+	results := make([]*applicationsmodels.IdsecPCloudApplicationAuthMethod, len(values))
+	errs := make([]error, len(values))
+	var wg sync.WaitGroup
+	for i, value := range values {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = service.CreateAuthMethod(certAttrCreate(value))
+		}()
+	}
+	wg.Wait()
+
+	seen := map[string]bool{}
+	for i, value := range values {
+		if errs[i] != nil {
+			t.Fatalf("Create %d failed: %v", i, errs[i])
+		}
+		if results[i].SubjectAlternativeName[0].Value != value {
+			t.Errorf("Create %d got the record of another create: %+v", i, results[i])
+		}
+		seen[results[i].AuthID] = true
+	}
+	if len(seen) != len(values) {
+		t.Errorf("Expected %d distinct auth IDs, got %d", len(values), len(seen))
+	}
+	if fake.posts != len(values) {
+		t.Errorf("Expected %d POSTs, got %d", len(values), fake.posts)
+	}
+	if lost := fake.lost.Load(); lost != 0 {
+		t.Errorf("%d overlapping POSTs lost their record, writes to one application must be serialized", lost)
+	}
+}
+
+func TestCreateAuthMethodKubernetesDistinctIDs(t *testing.T) {
+	t.Parallel()
+	service, _ := newServiceWithFakeAPI(t)
+
+	create := func(namespace string) *applicationsmodels.IdsecPCloudCreateApplicationAuthMethod {
+		image, envName, envValue := "img", "ENV", "val"
+		return &applicationsmodels.IdsecPCloudCreateApplicationAuthMethod{
+			AppID: "app-123", AuthType: applicationsmodels.ApplicationAuthMethodKubernetes, AuthValue: "k8s",
+			Namespace: &namespace, Image: &image, EnvVarName: &envName, EnvVarValue: &envValue,
+		}
+	}
+	first, err := service.CreateAuthMethod(create("ns-a"))
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	second, err := service.CreateAuthMethod(create("ns-b"))
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	if first.AuthID == second.AuthID || *second.Namespace != "ns-b" {
+		t.Errorf("Expected distinct records, got %+v and %+v", first, second)
+	}
+}
+
+func TestCreateAuthMethodDifferentApplicationsAreNotSerialized(t *testing.T) {
+	t.Parallel()
+	service, fake := newServiceWithFakeAPI(t)
+	fake.rendezvous = 2
+
+	var wg sync.WaitGroup
+	for _, appID := range []string{"app-a", "app-b"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			create := certAttrCreate(appID + ".example.com")
+			create.AppID = appID
+			if _, err := service.CreateAuthMethod(create); err != nil {
+				t.Errorf("Expected no error for %s, got %v", appID, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if fake.maxInFlight.Load() < 2 {
+		t.Errorf("Expected POSTs for different applications to overlap, max in flight was %d", fake.maxInFlight.Load())
+	}
+}
+
+// Application IDs may be case-insensitive on the server, so differing casing must share one lock.
+func TestCreateAuthMethodLockIgnoresApplicationIDCase(t *testing.T) {
+	t.Parallel()
+	service, fake := newServiceWithFakeAPI(t)
+	fake.loseOverlapping = true
+
+	var wg sync.WaitGroup
+	for i, appID := range []string{"CaseApp", "caseapp", "CASEAPP"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			create := certAttrCreate(fmt.Sprintf("%d.example.com", i))
+			create.AppID = appID
+			if _, err := service.CreateAuthMethod(create); err != nil {
+				t.Errorf("Expected no error for %s, got %v", appID, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if fake.maxInFlight.Load() != 1 {
+		t.Errorf("Expected writes to one application to be serialized, max in flight was %d", fake.maxInFlight.Load())
+	}
+}
+
+// When the API reformats a value nothing matches, and create must not wait out every retry while it
+// holds the application lock.
+func TestCreateAuthMethodReformattedValueReturnsWithoutWaiting(t *testing.T) {
+	t.Parallel()
+	service, _ := newServiceWithFakeAPI(t)
+	posted := false
+	service.doPost = func(ctx context.Context, path string, body interface{}) (*http.Response, error) {
+		posted = true
+		return MockHTTPResponse(http.StatusCreated, ""), nil
+	}
+	service.doGet = func(ctx context.Context, path string, params interface{}) (*http.Response, error) {
+		if !posted {
+			return MockHTTPResponse(http.StatusOK, `{"authentication": []}`), nil
+		}
+		return MockHTTPResponse(http.StatusOK, `{"authentication": [{"auth_i_d": "1", "auth_type": "certificateattr", "subject": "", "issuer": "", "subject_alternative_name": "dns name = A.EXAMPLE.COM"}]}`), nil
+	}
+
+	start := time.Now()
+	result, err := service.CreateAuthMethod(certAttrCreate("a.example.com"))
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	if result.AuthID != "1" {
+		t.Errorf("Expected the only new record, got %+v", result)
+	}
+	if elapsed := time.Since(start); elapsed >= authMethodCreationRetryDelay {
+		t.Errorf("Expected create to return on the first listing, it took %v", elapsed)
+	}
+}
+
+func TestUpdateAuthMethodDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	service, fake := newServiceWithFakeAPI(t)
+	service.doDelete = func(ctx context.Context, path string, body interface{}, params interface{}) (*http.Response, error) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		fake.records = fake.records[:0]
+		return MockHTTPResponse(http.StatusOK, ""), nil
+	}
+	created, err := service.CreateAuthMethod(certAttrCreate("a.example.com"))
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.UpdateAuthMethod(&applicationsmodels.IdsecPCloudUpdateApplicationAuthMethod{
+			IdsecPCloudCreateApplicationAuthMethod: *certAttrCreate("b.example.com"),
+			AuthID:                                 created.AuthID,
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Expected no error, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("UpdateAuthMethod did not return, the application lock is probably taken twice")
+	}
+}
+
+func TestCreateAuthMethodReleasesLockOnError(t *testing.T) {
+	t.Parallel()
+	service, fake := newServiceWithFakeAPI(t)
+	failing := true
+	service.doPost = func(ctx context.Context, path string, body interface{}) (*http.Response, error) {
+		if failing {
+			return MockHTTPResponse(http.StatusInternalServerError, ""), nil
+		}
+		return fake.post(ctx, path, body)
+	}
+	if _, err := service.CreateAuthMethod(certAttrCreate("a.example.com")); err == nil {
+		t.Fatal("Expected the first create to fail")
+	}
+	failing = false
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.CreateAuthMethod(certAttrCreate("b.example.com"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Expected no error, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("create blocked, the application lock was not released after an error")
+	}
+}
+
+// An update re-creates the method from the stored state, where the unset attributes are empty lists.
+// The API rejects an empty list ("invalid parameter - Subject"), so it must not be sent.
+func TestCreateAuthMethodOmitsEmptyCertificateAttributes(t *testing.T) {
+	t.Parallel()
+	service, _ := newServiceWithFakeAPI(t)
+	var sent map[string]interface{}
+	service.doPost = func(ctx context.Context, path string, body interface{}) (*http.Response, error) {
+		sent = body.(map[string]interface{})["authentication"].(map[string]interface{})
+		return MockHTTPResponse(http.StatusCreated, ""), nil
+	}
+	service.doGet = func(ctx context.Context, path string, params interface{}) (*http.Response, error) {
+		if sent == nil {
+			return MockHTTPResponse(http.StatusOK, `{"authentication": []}`), nil
+		}
+		return MockHTTPResponse(http.StatusOK, `{"authentication": [{"auth_i_d": "1", "auth_type": "certificateattr", "subject": "", "issuer": "", "subject_alternative_name": "DNS Name=a.example.com"}]}`), nil
+	}
+
+	create := certAttrCreate("a.example.com")
+	create.Subject = []applicationsmodels.IdsecPCloudApplicationAuthMethodCertKeyVal{}
+	create.Issuer = []applicationsmodels.IdsecPCloudApplicationAuthMethodCertKeyVal{}
+	if _, err := service.CreateAuthMethod(create); err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	for _, key := range []string{"Subject", "Issuer"} {
+		if _, ok := sent[key]; ok {
+			t.Errorf("Expected %s to be omitted when empty, got %v", key, sent[key])
+		}
+	}
+	if _, ok := sent["SubjectAlternativeName"]; !ok {
+		t.Errorf("Expected SubjectAlternativeName to be sent")
 	}
 }
